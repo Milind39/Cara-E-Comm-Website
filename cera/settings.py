@@ -25,7 +25,7 @@ SECRET_KEY = 'REDACTED_SECRET'
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
-ALLOWED_HOSTS = ['carastore.onrender.com']
+ALLOWED_HOSTS = ['carastore-u349.onrender.com']
 
 
 # Application definition

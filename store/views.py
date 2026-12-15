@@ -5,7 +5,9 @@ from django.contrib.auth import authenticate, login, logout
 from .models import *
 from django.contrib.auth.models import User
 import re
-import random
+import secrets
+import hashlib
+import hmac
 import string
 from django.conf import settings
 from django.core.mail import send_mail
@@ -373,7 +375,7 @@ def login_user(request):
 
 
 def generate_otp():
-    return ''.join(random.choices(string.digits, k=6))
+    return ''.join(secrets.choice(string.digits) for _ in range(6))
 
 
 
@@ -444,18 +446,28 @@ def register_user(request):
             return render(request, 'register.html')
         
         
+        if User.objects.filter(username=username).exists():
+            messages.error(request, "Username is already taken.")
+            return render(request, 'page/register.html')
+
+        # Create inactive user immediately so Django hashes the password (never store plaintext passwords)
+        user = User.objects.create_user(
+            username=username,
+            email=email,
+            password=password1,
+            first_name=first_name or '',
+            last_name=last_name or '',
+            is_active=False,
+        )
+
         # Generate OTP and send verification email
         otp = generate_otp()
         send_verification_email(email, otp)
 
-         # Create the user but don't log them in yet
         request.session['pending_user'] = {
-            'username': username,
-            'first_name': first_name,
-            'last_name': last_name,
-            'email': email,
-            'password': password1,
-            'otp': otp
+            'user_id': user.id,
+            'otp_hash': hashlib.sha256(otp.encode()).hexdigest(),
+            'attempts': 0,
         }
 
         return redirect('verify_otp')  # Redirect to OTP verification page
@@ -486,43 +498,47 @@ def register_user(request):
 
 def verify_otp(request):
     if request.method == 'POST':
-        entered_otp = request.POST.get('otp')
+        entered_otp = (request.POST.get('otp') or '').strip()
         pending_user_data = request.session.get('pending_user')
 
         if not pending_user_data:
             messages.error(request, "Session expired or invalid. Please start the registration process again.")
-            return redirect('register')  #Redirect to registration page or a suitable page
+            return redirect('register')
 
-        expected_otp = pending_user_data.get('otp')
+        attempts = pending_user_data.get('attempts', 0)
+        if attempts >= 5:
+            del request.session['pending_user']
+            messages.error(request, "Too many invalid OTP attempts. Please register again.")
+            return redirect('register')
 
-        if entered_otp == expected_otp:
+        expected_hash = pending_user_data.get('otp_hash', '')
+        entered_hash = hashlib.sha256(entered_otp.encode()).hexdigest()
 
-            # Extract the necessary fields from pending_user_data
-            username = pending_user_data.get('username')
-            password = pending_user_data.get('password')
-            email = pending_user_data.get('email')
-            first_name = pending_user_data.get('first_name')
-            last_name = pending_user_data.get('last_name')
-            del pending_user_data['otp']  # Clear the OTP from the session data
-            # Create the user
-            try:
-                user = User.objects.create_user(username=username, password=password)
-                user.first_name = first_name
-                user.last_name = last_name
-                user.email = email
-                user.save()
-            except ValidationError as e:
-                messages.error(request, str(e))
-                return render(request, 'page/verify_otp.html')
-            # Create the customer
-            customer = Customer(user=user, first_name=first_name, last_name=last_name, email=email, password=password)
-            customer.save()
-            del request.session['pending_user']  # Clear the session data
+        if expected_hash and hmac.compare_digest(entered_hash, expected_hash):
+            user = User.objects.filter(id=pending_user_data.get('user_id')).first()
+            if not user:
+                del request.session['pending_user']
+                messages.error(request, "Account record not found. Please register again.")
+                return redirect('register')
+
+            user.is_active = True
+            user.save()
+            Customer.objects.get_or_create(
+                user=user,
+                defaults={
+                    'first_name': user.first_name,
+                    'last_name': user.last_name,
+                    'email': user.email,
+                },
+            )
+            del request.session['pending_user']
             login(request, user)
             messages.success(request, "Your account has been successfully registered...")
             return redirect('index')
 
         else:
+            pending_user_data['attempts'] = attempts + 1
+            request.session['pending_user'] = pending_user_data
             messages.error(request, "Invalid OTP. Please try again.")
             return render(request, 'page/verify_otp.html')
 
